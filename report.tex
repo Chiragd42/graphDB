@@ -15,15 +15,14 @@
 \usepackage{caption}
 \usepackage[backend=biber,style=numeric,sorting=none,maxbibnames=99,giveninits=true,doi=true,url=false,isbn=false]{biblatex}
 \usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!65!black]{hyperref}
-% Citation keys (e.g., SuEtAl2025RevisitingDynamicGraphStorage) are internal
-% identifiers for Biber; the compiled report displays numerical citations [1], [2], ...
-% Each [n] links to the complete bibliography entry, whose title and DOI link
-% directly to the published research paper.
+% Citation keys are source identifiers for Biber, not what readers see.
+% The finished PDF uses numbered citations [1], [2], etc., linked to
+% complete references with clickable DOI destinations.
 \addbibresource{references.bib}
 \DeclareFieldFormat[article,inproceedings]{title}{\mkbibquote{\iffieldundef{doi}{#1}{\href{https://doi.org/\thefield{doi}}{#1}}}}
 \DeclareFieldFormat{doi}{\href{https://doi.org/#1}{\nolinkurl{https://doi.org/#1}}}
 \AtBeginBibliography{\footnotesize}
-\hypersetup{pdftitle={Inside Dynamic Graph Storage: Balancing Reads, Writes, and Concurrency},pdfauthor={Anonymous},pdfsubject={Seminar report based on SIGMOD 2025 paper by Jixian Su et al.}}
+\hypersetup{pdftitle={Inside Dynamic Graph Storage: Balancing Reads, Writes, and Concurrency},pdfauthor={Chirag Dabhere},pdfsubject={Seminar report based on SIGMOD 2025 paper by Jixian Su et al.}}
 \setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
 \setlength{\floatsep}{9pt plus 2pt minus 2pt}
 \setlength{\intextsep}{9pt plus 2pt minus 2pt}
@@ -31,18 +30,47 @@
 \renewcommand{\arraystretch}{1.14}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
-\setcounter{tocdepth}{2}
+\setcounter{tocdepth}{1} % Only main sections appear in the table of contents
 \captionsetup{font=small,labelfont=bf,skip=5pt}
-\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,columns=fullflexible,frame=single,framesep=7pt,showstringspaces=false,aboveskip=6pt,belowskip=7pt,xleftmargin=4pt,xrightmargin=4pt}
+% Plain, unboxed code examples, matching the seminar sample's typography.
+\lstdefinestyle{seminarcode}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=none,
+  numbers=none,
+  showstringspaces=false,
+  aboveskip=9pt,
+  belowskip=9pt,
+  xleftmargin=0pt,
+  xrightmargin=0pt
+}
+\lstset{style=seminarcode}
 \title{Inside Dynamic Graph Storage: Balancing Reads, Writes, and Concurrency}
 \titlerunning{Inside Dynamic Graph Storage}
 \author{Chirag Dabhere}
-\authorrunning{Chirag Dabhere}
-\institute{}
+\authorrunning{Chirag Dabhere} % Author is retained on the title page
+\institute{Seminar ``Graph Database Management''\\\email{st193059@stud.uni-stuttgart.de}}
+% Keep the author's name on the title page, but hide LNCS's author-only
+% line in the table of contents. This does not change any bibliography entry.
+\makeatletter
+% LNCS adds the paper title and author as special contents entries.
+% Show only numbered main sections in the table of contents.
+\renewcommand{\l@title}[2]{}
+\renewcommand{\l@author}[2]{}
+\makeatother
 \begin{document}
 \maketitle
+% Show only the seven numbered sections in the table of contents.
+\makeatletter
+\def\l@title#1#2{}
+\def\l@author#1#2{}
+\makeatother
+% Keep the paper title in odd-page headers, but no author in even-page headers.
+\markboth{}{Inside Dynamic Graph Storage}
 \begin{abstract}
-Graph connections change while queries are running. A graph storage system must therefore handle edge insertions and deletions, read existing neighborhoods efficiently, and provide consistent results during concurrent access. These goals compete: a layout that speeds up traversal may make updates expensive, while techniques that allow parallel writes can slow down reads. This report examines those trade-offs using Su et al.'s SIGMOD 2025 study, \emph{Revisiting the Design of In-Memory Dynamic Graph Storage}, as its main source. The study places five established designs---LLAMA, Aspen, LiveGraph, Teseo, and Sortledton---within a common framework and compares their storage and concurrency mechanisms. We explain the mechanisms, examine the reported experiments on graph operations, mixed workloads, and memory use, and assess the limits of the evidence. The central finding is not that one system is always fastest. The appropriate design depends on the graph's structure, the balance of reads and updates, and the cost of maintaining consistent versions.
+Graph connections change while queries are running. A graph storage system must therefore handle edge insertions and deletions, quickly retrieve the neighbors of a vertex, and provide consistent results during concurrent access. Improving read performance can make updates slower, and vice versa. Allowing many updates to run at once can also increase the cost of reading. This report examines those trade-offs using Su et al.'s SIGMOD 2025 study, Revisiting the Design of In-Memory Dynamic Graph Storage, as its main source. The study places five established designs (LLAMA, Aspen, LiveGraph, Teseo, and Sortledton) within a common framework and compares their storage and concurrency mechanisms. We explain the mechanisms, examine the reported experiments on graph operations, mixed workloads, and memory use, and discuss what the results show and what they cannot tell us. The central finding is not that one system is always fastest. The appropriate design depends on the graph's structure, the balance of reads and updates, and the cost of maintaining consistent versions.
 \keywords{Dynamic Graph Storage \and Graph Databases \and In-Memory Data Structures \and Concurrency \and Performance Trade-offs}
 \end{abstract}
 \newpage
@@ -50,25 +78,22 @@ Graph connections change while queries are running. A graph storage system must 
 \newpage
 
 \section{Introduction}
-A graph records entities as vertices and connections as edges. Many applications need to query those connections while they continue to change: social networks add relationships, transaction networks receive new records, and analytical applications repeatedly traverse the current graph. Keeping an unchanging graph in memory is relatively straightforward. The challenge is to support the same queries while edges are inserted or deleted.
+A graph records entities as vertices and connections as edges. Many applications need to query those connections while they continue to change: social networks add relationships, transaction networks receive new records, and analytical applications repeatedly follow connections in the graph. Keeping an unchanging graph in memory is relatively straightforward. The challenge is to support the same queries while edges are inserted or deleted.
 
-A dynamic graph storage system must balance three requirements. \emph{Reads} should find and scan a vertex's neighbors quickly. \emph{Writes} should change those neighbors without reorganizing large amounts of data. \emph{Concurrency} should let readers observe a consistent graph while other threads commit updates. These requirements are closely linked. For example, keeping neighbors in one compact array is efficient for scanning, but leaves little room for insertions. Recording several versions of an edge helps readers and writers overlap, but makes each stored edge larger and more expensive to inspect.
+A dynamic graph storage system must balance three requirements. Reads should find and scan a vertex's neighbors quickly. Updates should add or remove connections without moving large amounts of stored data. Queries should see a consistent version of the graph even while other threads update it. These requirements are closely linked. For example, keeping neighbors in one compact array is efficient for scanning, but leaves little room for insertions. Keeping older versions of edges allows reads to continue while updates are made, but makes each stored edge larger and more expensive to inspect.
 
-Su et al. investigate these costs in \emph{Revisiting the Design of In-Memory Dynamic Graph Storage}, published at SIGMOD 2025 \cite{SuEtAl2025RevisitingDynamicGraphStorage}. Their contribution is a systematic comparison of existing designs rather than another storage engine. The authors examine LLAMA, Aspen, LiveGraph, Teseo, and Sortledton through a common abstraction, then use controlled experiments to separate the cost of data structures from the cost of concurrency control. This matters because a simple comparison of total execution times cannot explain \emph{why} one system wins on a particular workload.
+Su et al. investigate these costs in Revisiting the Design of In-Memory Dynamic Graph Storage, published at SIGMOD 2025 \cite{SuEtAl2025RevisitingDynamicGraphStorage}. Their contribution is a systematic comparison of existing designs rather than another storage engine. The authors compare LLAMA, Aspen, LiveGraph, Teseo, and Sortledton using the same model, then use controlled experiments to separate the cost of data structures from the cost of concurrency control. This matters because a simple comparison of total execution times cannot explain why one system wins on a particular workload.
 \subsection{Research question and scope}
-This report addresses the following question:
-\begin{quote}
-\emph{How do in-memory dynamic graph storage systems balance read performance, update performance, and concurrency, and which design choices explain the trade-offs observed in practice?}
-\end{quote}
-We first define the operations that storage systems must support and explain why static graph formats provide an important baseline. We then examine two design choices---how neighbors are stored and how concurrent updates are controlled---before introducing the five systems. Finally, we study the evaluation method, interpret the results, and discuss what the experiments do and do not establish.
+This report asks: How do in-memory dynamic graph storage systems balance read performance, update performance, and concurrency, and which design choices explain the trade-offs observed in practice?
+We begin with the basics of graph storage, including how vertices and edges are represented, how neighbor lists are organized, and how concurrent access is controlled. These concepts provide the basis for comparing the five systems. We then examine the experiments in Su et al. and discuss what their findings show, where the trade-offs arise, and what the study cannot establish.
 
 Su et al. are the primary source throughout. The original VLDB publications on LiveGraph, Teseo, and Sortledton clarify the systems' design goals \cite{ZhuEtAl2020LiveGraph,DeLeoBoncz2021Teseo,FuchsMarganGiceva2022Sortledton}. Other SIGMOD and VLDB papers provide limited supporting context. We report published measurements rather than claiming to have run new benchmarks.
 
-\section{Dynamic Graph Storage Basics}
-\subsection{Vertices, edges, and neighborhoods}
-For a directed graph $G=(V,E)$, $V$ is the set of vertices and $E$ the set of directed edges. An edge $(u,v)$ connects vertex $u$ to vertex $v$. The \emph{out-neighborhood} of $u$, written $N(u)$, is the set of vertices reached directly from $u$. Its size, $d(u)=|N(u)|$, is the out-degree of $u$. A vertex with a large $d(u)$ has many neighbors, which makes the cost of searching or scanning its edges particularly important \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\section{Fundamentals of Dynamic Graph Storage}
+\subsection{Graph Representation and Neighbor Sets}
+For a directed graph $G=(V,E)$, $V$ is the set of vertices and $E$ the set of directed edges. An edge $(u,v)$ connects vertex $u$ to vertex $v$. The out-neighborhood $N(u)$ contains all vertices that $u$ points to directly. Its size, $d(u)=|N(u)|$, is the out-degree of $u$. A vertex with a large $d(u)$ has many neighbors, which makes the cost of searching or scanning its edges particularly important \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-A dynamic graph changes over time. We can describe it as an initial graph $G_0$ followed by a sequence of updates $\Delta G_1,\Delta G_2,\ldots$. Each update may add or remove an edge or vertex. The study concentrates on changes to the graph's connections, especially its neighbor sets. Figure~\ref{fig:neighbor} illustrates one insertion. Logically, one neighbor is added. Physically, the operation may append an array entry, shift existing values, locate an indexed block, or copy part of an older graph version. Those differences are the starting point for the paper's comparison.
+A dynamic graph changes over time. We can describe it as an initial graph $G_0$ followed by a sequence of updates $\Delta G_1,\Delta G_2,\ldots$. Each update may add or remove an edge or vertex. The study concentrates on changes to the graph's connections, especially its neighbor sets. Figure~\ref{fig:neighbor} illustrates one insertion. Logically, one neighbor is added. In memory, the update may involve adding an entry, moving existing values, finding the correct block, or copying part of an older version. Those differences are the starting point for the paper's comparison.
 
 \begin{figure}[H]
 \centering
@@ -77,28 +102,28 @@ A dynamic graph changes over time. We can describe it as an initial graph $G_0$ 
 \label{fig:neighbor}
 \end{figure}
 
-Su et al. examine six basic operations. \texttt{SearchVtx} and \texttt{SearchEdge} locate vertices and edges; \texttt{ScanVtx} and \texttt{ScanNbr} traverse the vertex set or one neighborhood; and \texttt{InsVtx} and \texttt{InsEdge} perform insertions. Deletions follow similar steps. Comparing these operations isolates costs that are difficult to see inside a longer query \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Su et al. examine six basic operations. \texttt{SearchVtx} and \texttt{SearchEdge} locate vertices and edges; \texttt{ScanVtx} and \texttt{ScanNbr} traverse the vertex set or one neighborhood; and \texttt{InsVtx} and \texttt{InsEdge} perform insertions. Deletions follow similar steps. Testing these operations separately reveals costs that may be hidden in longer queries \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{From a query to a storage operation}
+\subsection{Graph Queries and Storage Operations}
 A query language specifies the information to return, not how the graph should be arranged in memory. For instance, the following Cypher query retrieves the users followed by a given user:
 \begin{lstlisting}
 MATCH (u:User {id: $userId})-[:FOLLOWS]->(v:User)
 RETURN v.id
 \end{lstlisting}
-A graph database may answer this request by finding vertex $u$ and scanning its outgoing edges. An insertion may need a search followed by changes to the stored neighborhood. The distinction matters: \emph{these are illustrative queries, not queries run in the SIGMOD experiments}. Su et al. measure underlying graph-topology operations, not the full Cypher language or query optimizer \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+A graph database may answer this request by finding vertex $u$ and scanning its outgoing edges. An insertion may need a search followed by changes to the stored neighborhood. The distinction matters: these are illustrative queries, not queries run in the SIGMOD experiments. Su et al. measure underlying graph-topology operations, not the full Cypher language or query optimizer \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Why static storage is the benchmark}
-To judge the cost of supporting updates, the study compares dynamic storage with an efficient format for static graphs. \emph{Compressed sparse row} (CSR) stores neighbors in one contiguous array and records the starting position of each vertex's neighbors in an offset array. Scanning is efficient because related entries lie close together in memory. CSR also avoids much of the metadata and unused capacity that dynamic structures require.
+\subsection{Static Storage as a Reference Point}
+To judge the cost of supporting updates, the study compares dynamic storage with an efficient format for static graphs. Compressed sparse row (CSR) stores neighbors in one contiguous array and records the starting position of each vertex's neighbors in an offset array. Scanning is efficient because related entries lie close together in memory. CSR also avoids much of the extra information and empty memory space needed by dynamic storage.
 
-The limitation is that CSR is not designed for frequent changes. Adding an edge may move many elements or require rebuilding parts of the arrays. Dynamic structures avoid some of that work by keeping spare space, indexes, edge versions, or snapshots. Each addition has a cost. CSR is therefore a useful \emph{read-only baseline}, not a transactional alternative with the same functionality \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+The limitation is that CSR is not designed for frequent changes. Adding an edge may move many elements or require rebuilding parts of the arrays. Dynamic structures avoid some of that work by keeping spare space, indexes, edge versions, or snapshots. Each addition has a cost. CSR is useful for comparing read performance and memory use, but it does not provide the same update support as dynamic systems \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-This establishes the first part of the problem: the arrangement of neighbor sets affects both reads and updates. The second part is how to preserve consistency when these operations happen together.
+The choice of storage layout therefore affects both reads and updates. Concurrency control adds another set of costs, which we consider next.
 
-\section{Two Design Choices That Shape Performance}
-\subsection{How should neighbors be stored?}
-The first design choice is how to store $N(u)$, the neighbors of vertex $u$. A contiguous dynamic array is straightforward to scan because the CPU can load nearby entries together. Appending an entry is also cheap when the array has free capacity. However, finding a particular neighbor in an unsorted array may require inspecting the whole list. Edge insertion can be slow if the system must first check whether that edge already exists.
 
-Sorting the neighbors makes searching faster through binary search, but an insertion in the middle can move many elements. Segmented storage takes a different route: it divides a large neighborhood into smaller sorted blocks and uses an index to locate the correct block. An insertion then rearranges fewer elements. The trade-off is extra index lookups and a more fragmented memory layout. Table~\ref{tab:layout} compares the options \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\subsection{Neighbor Storage Structures}
+The first design choice is how to store $N(u)$, the neighbors of vertex $u$. A continuous array is fast to scan because its entries are stored next to each other in memory. Appending an entry is also cheap when the array has free capacity. However, finding a particular neighbor in an unsorted array may require inspecting the whole list. Edge insertion can be slow if the system must first check whether that edge already exists.
+
+Sorting the neighbors makes searching faster through binary search, but an insertion in the middle can move many elements. Segmented storage takes a different route: it divides a large neighborhood into smaller sorted blocks and uses an index to locate the correct block. An insertion then rearranges fewer elements. However, the database needs extra index lookups, and the data is less closely grouped in memory. Table~\ref{tab:layout} compares the options \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 \begin{table}[H]
 \caption{Neighborhood layouts and their main trade-offs, based on Su et al. \cite{SuEtAl2025RevisitingDynamicGraphStorage}.}
@@ -117,49 +142,49 @@ Indexed blocks & Less movement during inserts & Index overhead and less locality
 
 The study also examines the index used to find a vertex before accessing its neighbors. When vertex identifiers are compact integers, direct array indexing can be much faster than a hash table or balanced tree. Efficient neighbor storage alone is not enough if locating the vertex is costly \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{How should readers and writers share a graph?}
+\subsection{Versioning for Concurrent Reads and Writes}
 The second design choice is how reads and writes interact. A reader should see a consistent graph even if a writer changes the same neighborhood during a query. The system therefore needs to decide which version of each edge is visible and how conflicting operations can proceed.
 
-\emph{Multi-version concurrency control} (MVCC) addresses visibility by retaining information about previous states. A reader can use the graph state valid when its query began rather than mixing old and newly committed edges. Maintaining these versions enables concurrent access, but consumes memory and adds checks when the database retrieves data \cite{SuEtAl2025RevisitingDynamicGraphStorage,WuEtAl2017MVCC}.
+Multi-version concurrency control (MVCC) keeps information about older graph versions so queries can read a consistent state. This means a query can use the graph state from its starting time instead of mixing old and new edges. Maintaining these versions enables concurrent access, but consumes memory and adds checks when the database retrieves data \cite{SuEtAl2025RevisitingDynamicGraphStorage,WuEtAl2017MVCC}.
 
-There are two broad approaches in the systems under study. \emph{Fine-grained versioning} records information for individual edges or neighbors. It can accommodate multiple writers, although a reader may need a timestamp check for every edge. \emph{Coarse-grained versioning} keeps larger snapshots, often using copy-on-write: changed blocks are copied while older snapshots remain available to readers. This simplifies reads, but creating snapshots and limiting writers can make updates expensive \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+There are two broad approaches in the systems under study. Fine-grained versioning tracks changes to individual edges or neighbors. It can accommodate multiple writers, although a reader may need a timestamp check for every edge. Coarse-grained versioning keeps larger snapshots, often using copy-on-write: changed blocks are copied while older snapshots remain available to readers. This simplifies reads, but creating snapshots and limiting writers can make updates expensive \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Version visibility is not the same as locking}
-Version management determines \emph{what a reader can see}; concurrency protocols determine \emph{how updates can run safely}. Under strict two-phase locking (S2PL), a transaction holds the necessary exclusive locks until it finishes. Optimistic concurrency control (OCC) allows work to proceed and checks for conflicting changes before commit. A conflicting transaction may have to abort and retry. Both approaches preserve correctness, but their performance depends on how often operations access the same data.
+\subsection{Locking and Optimistic Concurrency}
+Versioning controls which data a query can read, while concurrency control makes sure simultaneous operations are handled safely. Under strict two-phase locking (S2PL), a transaction holds the necessary exclusive locks until it finishes. Optimistic concurrency control (OCC) allows work to proceed and checks for conflicting changes before commit. A conflicting transaction may have to abort and retry. Both approaches preserve correctness, but their performance depends on how often operations access the same data.
 
-Independent neighborhoods can often be updated at the same time. In contrast, many threads targeting one highly connected vertex may contend for the same lock. The study therefore examines graphs with different degree distributions and measures contention rather than assuming every update has the same cost \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Independent neighborhoods can often be updated at the same time. In contrast, multiple threads updating the same highly connected vertex may compete for the same lock. The study therefore examines graphs with different degree distributions and measures contention rather than assuming every update has the same cost \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-The next section shows how these two choices---neighbor layout and concurrency control---are combined in five existing systems.
+Together, storage layout and concurrency control explain many of the differences between the five systems examined next.
 
-\section{How the Five Systems Make These Choices}
-The five systems address the same general problem, but make different design choices. For each, we consider three questions: how are neighbors stored, how are versions and writes managed, and what performance cost follows from those decisions? The descriptions below use Su et al. as the common comparison and refer to the original VLDB publications where appropriate.
+\section{Existing Dynamic Graph Storage Systems}
+The five systems address the same general problem, but use different combinations of storage structures and concurrency mechanisms. We compare each system's design and the costs it introduces. Su et al. provide the common basis for this comparison, with additional details from the original VLDB publications where available.
 
-\subsection{LiveGraph: prioritize sequential scans}
-LiveGraph is designed around a simple observation: many graph workloads spend much of their time scanning neighbor lists. Its original VLDB paper introduces the Transactional Edge Log (TEL), which organizes edge records to keep scans sequential even in the presence of transactions \cite{ZhuEtAl2020LiveGraph}. In the common abstraction used by Su et al., the neighbor representation is an unsorted dynamic array, with timestamps recording when edge versions become visible \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\subsection{LiveGraph: Sequential Neighbor Scans}
+LiveGraph is designed around a simple observation: many graph workloads spend much of their time scanning neighbor lists. Its original VLDB paper introduces the Transactional Edge Log (TEL), which stores edge records so they can be scanned sequentially while transactions take place \cite{ZhuEtAl2020LiveGraph}. In the common abstraction used by Su et al., the neighbor representation is an unsorted dynamic array, with timestamps recording when edge versions become visible \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-This design makes scans efficient because records are stored together. It can also append new edge versions. However, an unsorted array is costly to search when a neighborhood is large. LiveGraph uses a Bloom filter to rule out some searches for absent edges, but the filter cannot identify the position of an existing edge. The original advantage in scanning therefore comes with a search cost that also affects insertions \cite{SuEtAl2025RevisitingDynamicGraphStorage,ZhuEtAl2020LiveGraph}.
+This design makes scans efficient because records are stored together. It can also append new edge versions. However, an unsorted array is costly to search when a neighborhood is large. A Bloom filter helps LiveGraph rule out many missing edges without scanning the full neighbor list, but the filter cannot identify the position of an existing edge. The original advantage in scanning therefore comes with a search cost that also affects insertions \cite{SuEtAl2025RevisitingDynamicGraphStorage,ZhuEtAl2020LiveGraph}.
 
-\subsection{Sortledton: index sorted blocks}
+\subsection{Sortledton: Indexed Neighbor Blocks}
 Sortledton stores neighbors in sorted blocks connected by a skip-list index. A search uses the index to reach the right block instead of scanning an entire neighborhood. During updates, a full block can split and an underfilled block can merge with another. This reduces data movement compared with inserting into one large sorted array \cite{FuchsMarganGiceva2022Sortledton,SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Small neighborhoods need less machinery. Sortledton therefore uses a simple sorted array below a size threshold, switching to indexed blocks when a neighborhood grows \cite{FuchsMarganGiceva2022Sortledton}.
+Small neighbor lists do not require a complex index. Sortledton therefore uses a simple sorted array below a size threshold, switching to indexed blocks when a neighborhood grows \cite{FuchsMarganGiceva2022Sortledton}.
 
-To manage concurrency, Sortledton keeps version chains for edges and acquires write locks in vertex-ID order. The fixed ordering prevents deadlocks caused by circular waiting. Multiple writers can update different vertices, but version chains, block metadata, and index navigation increase memory use and scan cost \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+To manage concurrency, Sortledton keeps version chains for edges and acquires write locks in vertex-ID order. Acquiring locks in a fixed order prevents deadlocks, where transactions become stuck waiting for each other. Multiple writers can update different vertices, but version chains, block metadata, and index navigation increase memory use and scan cost \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Teseo: combine ordered storage with free space}
-Teseo keeps edges ordered in a \emph{packed memory array} (PMA), an array with empty slots between groups of values. These gaps make insertions less costly because fewer entries need to move. Teseo organizes the array into larger indexed segments and can use write-optimized segments when insertions become frequent \cite{DeLeoBoncz2021Teseo}.
+\subsection{Teseo: Packed Memory Arrays}
+Teseo keeps edges ordered in a packed memory array (PMA), an array with empty slots between groups of values. These gaps make insertions less costly because fewer entries need to move. Teseo organizes the array into larger indexed segments and can use write-optimized segments when insertions become frequent \cite{DeLeoBoncz2021Teseo}.
 
 Its ordered segments retain much of the benefit of sequential scanning while allowing updates. The original system uses optimistic concurrency control and fine-grained versions. This is distinct from the common experimental sandbox in Su et al., which standardizes fine-grained concurrency control to compare storage containers more fairly. Segments, indexes, and edge versions still add overhead relative to CSR \cite{DeLeoBoncz2021Teseo,SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Aspen: keep readers on stable snapshots}
+\subsection{Aspen: Copy-on-Write Snapshots}
 Aspen takes a snapshot-based approach. It uses copy-on-write and persistent tree structures, so an update creates new versions of the affected blocks and index paths while unchanged data can be shared. Readers continue to access an existing graph snapshot as the next version is prepared \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Readers do not need to inspect a separate version record for every edge, which can reduce interference during long scans. The cost moves to updates: publishing a new snapshot requires copying affected structures, and the evaluated version uses a single writer. Processing many edge changes in one batch can spread the snapshot cost across those changes \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Readers do not need to inspect a separate version record for every edge, which can reduce interference during long scans. However, updates become more expensive because creating a new snapshot requires copying parts of the storage structure, and the evaluated version uses a single writer. Updating many edges together reduces the average cost of creating a snapshot \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{LLAMA: use versioned arrays for snapshots}
+\subsection{LLAMA: Multiversioned Arrays}
 LLAMA maintains multiple versions of array-based graph storage. It aims to preserve efficient array scans while supporting updates and older snapshots. That requires additional structures to locate data in each version, and copying these structures can become costly as the graph grows \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-The authors include LLAMA in the design analysis, but omit it from several performance plots because its memory consumption caused problems in their test setup. An absent value should not be read as a measured ranking against the other systems \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+The authors include LLAMA in the design analysis, but omit it from several performance plots because its memory consumption caused problems in their test setup. Because LLAMA is missing from some results, we cannot use those experiments to rank it against the other systems \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 \begin{table}[H]
 \caption{The five designs compared by Su et al. \cite{SuEtAl2025RevisitingDynamicGraphStorage}. OCC describes Teseo's original design; the shared fine-grained sandbox uses a standardized protocol.}
@@ -178,23 +203,23 @@ LLAMA & Multiversioned arrays & Coarse snapshots: array scans, snapshot overhead
 \end{tabularx}
 \end{table}
 
-Having compared the design choices, we can now examine whether the reported performance differences come from the graph containers, the concurrency mechanisms, or their interaction.
+The comparison illustrates why final throughput alone is not enough. The next section explains how Su et al. separate the effects of storage layout and concurrency control.
 
-\section{Experimental Method}
-\subsection{Why a common test matters}
+\section{Experimental Methodology}
+\subsection{The Common Testing Framework}
 The original papers evaluate their systems under different workloads and configurations. Comparing their headline speedups would therefore mix the effect of the storage design with differences in experimental setup. Su et al. address this problem by testing the designs under shared operations and settings \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Their framework has two parts. Adapters connect the original implementations to a common set of operations, allowing a system-level comparison. A separate test sandbox reimplements selected storage and concurrency techniques so they can be varied independently. For example, the sandbox uses a common protocol for fine-grained concurrency control, rather than comparing every system only with its original synchronization method. This helps identify causes, but means sandbox results should not be described as end-to-end performance of the unchanged products \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Their framework has two parts. Adapters connect the original implementations to a common set of operations, allowing a system-level comparison. The researchers also recreate selected storage and concurrency techniques so they can test each technique separately. For example, the sandbox uses a common protocol for fine-grained concurrency control, rather than comparing every system only with its original synchronization method. This helps identify causes, but means these results describe individual techniques, not the overall performance of the original systems \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 The authors also break an operation's cost into the overhead of coordinating access and the cost of its individual steps, such as finding a vertex or scanning neighbors. The latter can be increased by version checks. A simplified form of their model is
 \begin{equation}
 T_{\mathrm{operation}} = T_{\mathrm{coordination}} + \sum_{p \in \mathrm{steps}} \alpha_p T_p.
 \label{eq:cost}
 \end{equation}
-where $T_p$ is the basic cost of a step and $\alpha_p$ is its concurrency overhead factor. The equation organizes the analysis; it is not a formula for predicting exact query latency. Its value is that it separates costs that a single total-time measurement would hide \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+where $T_p$ is the basic cost of a step and $\alpha_p$ is its concurrency overhead factor. The equation helps explain where the costs come from, but it does not predict exactly how long a query will take. Its value is that it separates costs that a single total-time measurement would hide \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Hardware, datasets, and operations}
-The experiments use one Linux server with an AMD EPYC 7543 CPU (32 physical cores) and 128~GB of RAM. The study therefore evaluates \emph{multithreaded shared-memory performance}, not communication across distributed graph partitions. Its eight datasets cover social, financial, citation, web, game, and synthetic graphs, with edge counts reaching hundreds of millions \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\subsection{Hardware, Datasets, and Workloads}
+The experiments use one Linux server with an AMD EPYC 7543 CPU (32 physical cores) and 128~GB of RAM. The study therefore evaluates multithreaded shared-memory performance, not communication across distributed graph partitions. Its eight datasets cover social, financial, citation, web, game, and synthetic graphs, with edge counts reaching hundreds of millions \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 \begin{table}[H]
 \caption{Selected datasets from Su et al., Table 3 \cite{SuEtAl2025RevisitingDynamicGraphStorage}; M = million.}
@@ -212,22 +237,22 @@ Graph500 & 8.9 & 260.4 & Synthetic, skewed graph \\
 \end{tabularx}
 \end{table}
 
-For the timestamped LDBC and NFT datasets, update order follows the recorded edge timestamps. For the others, the authors shuffle edges, load 80\% as the initial graph, and use the remaining 20\% for insertions. The workload includes basic operations, PageRank, breadth-first search, shortest paths, connected components, and triangle counting. Controlled insertion streams make comparisons easier, but do not reproduce every burst or correlation in a real update stream \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+For the timestamped LDBC and NFT datasets, update order follows the recorded edge timestamps. For the others, the authors shuffle edges, load 80\% as the initial graph, and use the remaining 20\% for insertions. The workload includes basic operations, PageRank, breadth-first search, shortest paths, connected components, and triangle counting. Using controlled updates makes comparison easier, but real systems may experience sudden bursts or repeated updates to the same data \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-The benchmark therefore has a clear scope: it isolates storage-level costs under a controlled range of graph structures and workloads. The next section considers what those measurements actually show.
+These experiments isolate storage-level costs under controlled conditions. The next section examines what the measurements reveal about read speed, update speed, concurrent access, and memory use.
 
-\section{Experimental Results}
-\subsection{Neighbor scanning: contiguous storage is efficient}
-The study first measures graph containers without concurrency-control overhead. Contiguous arrays perform well when a query scans an entire neighborhood: nearby memory locations are read in sequence. Segmented structures can perform more index lookups and trigger extra cache misses, branch mispredictions, and instructions \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\section{Performance Analysis and Comparison}
+\subsection{Neighbor Scanning and Edge Searching}
+The study first tests the storage structures without including the cost of locking and version checks. Contiguous arrays perform well when a query scans an entire neighborhood: nearby memory locations are read in sequence. Segmented storage can require more index lookups and cause extra cache misses and branch mispredictions \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Teseo is relatively efficient among the segmented designs because its packed segments still support sequential access. In the authors' Figure 12, Teseo reaches roughly 52--77\% of the scan throughput of the simple adjacency-list baseline on the evaluated real-world graphs. Segmentation therefore makes updates practical without always matching the scan speed of contiguous arrays \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Teseo is relatively efficient among the segmented designs because its packed segments still support sequential access. In the authors' Figure 12, Teseo reaches roughly 52\% to 77\% of the scan throughput of the simple adjacency-list baseline on the evaluated real-world graphs. Segmented storage supports efficient updates, but scanning may still be slower than with continuous arrays \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 Searching for one edge can reverse the result. A sorted array supports binary search, whereas an unsorted LiveGraph neighborhood may need a full scan. The vertex index matters too, because every edge operation must first locate its source vertex \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Edge insertion: search and data movement matter}
+\subsection{Edge Insertions and Batch Updates}
 An edge insertion may require more than an append. The system may first search for an existing edge, find the correct indexed block, move entries, create a version, or copy part of a snapshot. LiveGraph's append-friendly layout does not remove the cost of searching a large unsorted neighborhood. Teseo and Sortledton benefit from indexed storage on larger neighborhoods, while Aspen pays for copying affected structures \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Figure~\ref{fig:inserts} redraws the authors' 32-thread insertion results. On LiveJournal, several designs achieve similar throughput, while the denser Graph500 dataset shows a larger advantage for Teseo and Sortledton. These values describe one controlled setup, not a general ranking of complete graph databases.
+Figure~\ref{fig:inserts} redraws the authors' 32-thread insertion results. On LiveJournal, several designs achieve similar throughput, while the denser Graph500 dataset shows a larger advantage for Teseo and Sortledton. These results apply to the tested setup and do not prove that one database is always faster than another.
 
 \begin{figure}[H]
 \centering
@@ -238,29 +263,28 @@ Figure~\ref{fig:inserts} redraws the authors' 32-thread insertion results. On Li
 
 Block size changes the balance: larger blocks improve locality but may require more movement during insertion, while smaller blocks increase index overhead. In this experiment, 256 entries per block worked well for insertion, although other workloads may favor a different size \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Graph algorithms: storage costs accumulate}
-Basic operations explain individual costs, but longer algorithms show how those costs accumulate. PageRank repeatedly scans neighborhoods; triangle counting also relies on efficient intersections of neighbor sets. CSR performs strongly because it stores edges compactly and avoids per-edge version checks. The comparison measures storage performance during graph algorithms, not the full feature set of a property-graph database \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\noindent\textbf{Batch updates.} The number of updates grouped into a batch changes the ranking. Fine-grained methods handle small, independent updates well because multiple writers can run. Larger batches require more locks held for longer periods, increasing contention. Aspen pays to create a snapshot, but a large batch spreads that cost over many edges. In the authors' Figure 19, Aspen surpasses the fine-grained methods for batches larger than 256 updates in the reported configurations \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Concurrency: why more threads may not help}
-The next experiments restore version management and synchronization. Fine-grained designs must check which edge versions are visible to a query. The authors report that this reduces scan throughput by a factor of 2.0--5.7 in their tests. They also find that version information, rather than lock acquisition alone, explains much of the slowdown. Even a lightweight lock cannot remove the memory accesses needed for per-edge version checks \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\subsection{Graph Analytics}
+Tests of individual operations show where time is spent. Graph algorithms use many of these operations, so their costs add up. PageRank repeatedly reads the neighbors of vertices, while triangle counting compares neighbor lists to find common neighbors. CSR performs strongly because it stores edges compactly and avoids per-edge version checks. The comparison measures storage performance during graph algorithms, not the full feature set of a property-graph database \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+
+\subsection{Concurrency and Mixed Workloads}
+The next experiments restore version management and synchronization. Fine-grained designs must check which edge versions are visible to a query. The authors report that this reduces scan throughput by a factor of 2.0 to 5.7 in their tests. They also find that version information, rather than lock acquisition alone, explains much of the slowdown. Even a lightweight lock cannot remove the memory accesses needed for per-edge version checks \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 More threads also reach hardware limits. In some dense-graph scans, eight threads already use most of the available memory bandwidth. Adding threads then brings smaller speedups because the threads compete for access to memory \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 Insertions face a different limit: contention for frequently accessed vertices. When several writers need exclusive access to the same high-degree vertex, many threads cannot advance at once. As a result, insertion throughput may scale poorly despite the available CPU cores. The location of updates matters as much as their overall number \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Mixed workloads: readers can slow writers}
-To test interference, the authors mix PageRank readers with edge-insertion writers, using 32 threads in total. With 31 readers and one writer, the tested fine-grained methods achieve only 31.75--46.58\% of the writer throughput measured without readers. This is a result for that specific workload and test machine, not a prediction for every graph database \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\noindent\textbf{Mixed read and write workloads.}
+To test interference, the authors mix PageRank readers with edge-insertion writers, using 32 threads in total. With 31 readers and one writer, the tested fine-grained methods achieve only 31.75\% to 46.58\% of the writer throughput measured without readers. This is a result for that specific workload and test machine, not a prediction for every graph database \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-Aspen shows less read interference because readers can stay on existing snapshots. Yet the single-writer design limits how many independent updates proceed simultaneously. Stable reads and lower write throughput are therefore two sides of the same design choice \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+Aspen shows less read interference because readers can stay on existing snapshots. However, Aspen permits only one writer at a time, even when updates affect different vertices. Stable reads and lower write throughput are therefore two sides of the same design choice \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-\subsection{Batch size changes the outcome}
-The number of updates grouped into a batch changes the ranking. Fine-grained methods handle small, independent updates well because multiple writers can run. Larger batches require more locks held for longer periods, increasing contention. Aspen pays to create a snapshot, but a large batch spreads that cost over many edges. In the authors' Figure 19, Aspen surpasses the fine-grained methods for batches larger than 256 updates in the reported configurations \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
-
-\subsection{Memory use is a major trade-off}
+\subsection{Memory Consumption}
 Memory use is a third major cost. Dynamic structures retain timestamps, version chains, indexes, and unused space for future insertions. That overhead matters because it can determine whether a graph fits in RAM. Table~\ref{tab:memory} shows a particularly clear example: the dynamic approaches require much more memory than static CSR, and the gap differs sharply between implementations \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 \begin{table}[H]
-\caption{Resident memory use in GB, from Su et al., Table 9 \cite{SuEtAl2025RevisitingDynamicGraphStorage}. Dynamic methods include version metadata.}
+\caption{Memory used in RAM (GB), from Su et al., Table 9 \cite{SuEtAl2025RevisitingDynamicGraphStorage}. Dynamic methods include version metadata.}
 \label{tab:memory}
 \centering\small
 \begin{tabular}{@{}lrr@{}}
@@ -277,9 +301,9 @@ Sortledton & 4.31 & 19.55 \\
 \end{tabular}
 \end{table}
 
-\section{Interpreting the Trade-offs}
-\subsection{What the results tell us}
-The results answer the report's central question: no design improves reads, writes, and concurrency without cost. Contiguous arrays favor scanning. Indexed blocks improve searching and insertion in larger neighborhoods. Fine-grained versions permit multiple writers, but increase the work done by readers. Snapshot-based systems reduce read interference, yet can make small updates costly. These are different ways of distributing the same costs \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\section{Discussion and Limitations}
+\subsection{Interpreting the Results}
+The results show that improving read speed, update speed, or concurrency often makes another operation more expensive. Contiguous arrays favor scanning. Indexed blocks improve searching and insertion in larger neighborhoods. Fine-grained versions permit multiple writers, but increase the work done by readers. Snapshot-based systems reduce read interference, yet can make small updates costly. These are different ways of distributing the same costs \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 The useful question is therefore not which system is fastest overall, but which costs matter for the intended workload. Table~\ref{tab:workload} summarizes the implications of the reported design trade-offs. It is an interpretation of the evidence rather than another measured benchmark.
 
@@ -294,34 +318,34 @@ Important workload & Useful property & Cost to examine \\
 Long neighborhood scans & Contiguous storage; low version-check overhead & Update flexibility and memory use \\
 Frequent single-edge changes & Indexed blocks; concurrent writers & Search overhead and lock contention \\
 Large update batches & Amortized snapshot creation & Single-writer restriction \\
-Mixed reads and writes & Snapshot isolation or efficient version checks & Read--write interference \\
+Mixed reads and writes & Snapshot isolation or efficient version checks & Interference between reads and writes \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\subsection{High degree does not mean frequent change}
+\subsection{High-Degree Vertices and Update Frequency}
 The study observes contention involving high-degree vertices, but degree and update frequency are not the same. Degree is the number of existing neighbors; update frequency is the number of edge changes within a time window. A vertex may have many stable edges, or few edges that change repeatedly. The study does not identify update hotspots by measuring per-vertex change rates.
 
-This distinction motivates a further question: could a storage engine use recent update rates, not just vertex degree, to adapt a neighborhood's storage or synchronization policy? Su et al. do not test such a detector. Terrace, another SIGMOD system, adjusts storage structures according to vertex degree rather than recent changes \cite{PandeyEtAl2021Terrace}. Adaptive storage based on update intensity is therefore a potential direction, not an established result of these papers.
+This distinction motivates a further question: could a storage engine use recent update rates, not just vertex degree, to adapt a neighborhood's storage or synchronization policy? Su et al. do not test such a detector. Terrace, another SIGMOD system, adjusts storage structures according to vertex degree rather than recent changes \cite{PandeyEtAl2021Terrace}. Adapting storage based on how often edges change is therefore an idea for future research. The cited papers do not test this approach.
 
-\subsection{How related studies fit into the picture}
+\subsection{Related Studies and Scope}
 Related work helps define what this report does not claim. Terrace adapts storage to degree-skewed graphs; RisGraph focuses on processing evolving graphs incrementally; and the LDBC benchmark specifies broader interactive workloads \cite{PandeyEtAl2021Terrace,FengEtAl2021RisGraph,ErlingEtAl2015LDBC}. These studies are relevant context, but do not replace the storage-level evidence from Su et al.
 
-\section{Limitations and Research Directions}
-The first limitation is \emph{hardware scope}. All experiments run on a single multicore server. The results explain shared-memory concurrency, cache behavior, and memory bandwidth. They do not show how the designs scale across many servers, where partitioning and network communication would introduce different costs \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+\subsection{Limitations and Future Research}
+The first limitation is hardware scope. All experiments run on a single multicore server. The results explain shared-memory concurrency, cache behavior, and memory bandwidth. They do not show how the designs scale across many servers, where partitioning and network communication would introduce different costs \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
-The second limitation is the \emph{data model}. The experiments focus on topology---vertices and their relationships---rather than full labeled property graphs. Real graph databases may also manage labels, properties, attribute indexes, query optimization, durability, and recovery. Those components change end-to-end performance. The topology-only comparison isolates important mechanisms, but it cannot rank complete database products on their full workloads.
+The second limitation is the data model. The experiments focus on graph topology, meaning vertices and their relationships, rather than full labeled property graphs. Real graph databases may also manage labels, properties, attribute indexes, query optimization, durability, and recovery. Those components change end-to-end performance. The topology-only comparison isolates important mechanisms, but it cannot rank complete database products on their full workloads.
 
-The third limitation concerns \emph{update patterns}. Randomized insertion order is useful for controlled comparisons, but real streams can contain bursts, repeated updates to the same neighborhoods, and deletions. These patterns might alter contention and version-management costs. Varying update concentration would help determine when a storage design begins to struggle.
+The third limitation concerns update patterns. Randomized insertion order is useful for controlled comparisons, but real streams can contain bursts, repeated updates to the same neighborhoods, and deletions. These patterns might alter contention and version-management costs. Varying update concentration would help determine when a storage design begins to struggle.
 
-The study points toward reducing per-edge version-checking costs, improving memory locality, and limiting contention on shared neighborhoods. Future comparisons could combine controlled microbenchmarks with realistic update streams and full graph queries. These are research opportunities motivated by the measured limitations, not solutions evaluated in this report \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
+The study points toward reducing per-edge version-checking costs, improving memory locality, and limiting contention on shared neighborhoods. Future comparisons could combine controlled microbenchmarks with realistic update streams and full graph queries. These suggestions address limitations of the study. They have not been tested in its experiments or in this report \cite{SuEtAl2025RevisitingDynamicGraphStorage}.
 
 \section{Conclusion}
 Dynamic graph storage has to support change without making reads too expensive. Adding an edge may be simple at the graph level, but the storage engine may need to search, move data, create versions, or copy an index. These costs also affect later scans and analytical queries. Concurrent access adds another challenge when many operations reach the same neighborhood.
 
-Su et al.'s SIGMOD 2025 comparison makes these trade-offs easier to identify by separating graph containers from concurrency control. The evidence favors contiguous storage for sequential scans, indexed segments for some update-heavy neighborhoods, and snapshots when reducing read--write interference is important. At the same time, per-edge versions require extra memory and checking, while synchronization limits parallel updates. Batch size can reverse the preferred design.
+Su et al.'s SIGMOD 2025 comparison makes these trade-offs easier to identify by separating graph containers from concurrency control. The experiments show that contiguous arrays are efficient for scanning neighbors. Indexed blocks can make insertions faster in large neighborhoods, while snapshots allow reads to proceed with less interference from writes. At the same time, per-edge versions require extra memory and checking, while synchronization limits parallel updates. Batch size can reverse the preferred design.
 
-The report's main answer is that no design is best across all three requirements. Storage layout and concurrency control must be evaluated together for the reads, writes, and update distribution an application expects. That is the most useful lesson of the original study and the basis for more realistic experiments on dynamic graph storage.
+Overall, the study shows that no single design performs best for reads, writes, and concurrency at the same time. Storage layout and concurrency control must be considered together, based on how often an application reads and writes data and which parts of the graph are updated. That is the most useful lesson of the original study and the basis for more realistic experiments on dynamic graph storage.
 
 \clearpage
 \printbibliography[title={References}]
